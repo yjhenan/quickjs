@@ -924,6 +924,12 @@ void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRejectionTrac
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSRuntime *rt, void *opaque);
 void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+/* T58 r7：跨线程中断请求快路径。置位后 js_poll_interrupts 的每次检查都会
+   立即回调 JSInterruptHandler，不再等 interrupt_counter 的 10000 次轮询。
+   JS_RequestInterruptFlag 可从任意线程调用；JS_ClearInterruptFlag 由中断
+   回调在执行线程上调用。二者只改一个小标志，不改 runtime 的其他状态。 */
+void JS_RequestInterruptFlag(JSRuntime *rt);
+void JS_ClearInterruptFlag(JSRuntime *rt);
 /* if can_block is TRUE, Atomics.wait() can be used */
 void JS_SetCanBlock(JSRuntime *rt, JS_BOOL can_block);
 /* select which debug info is stripped from the compiled code */

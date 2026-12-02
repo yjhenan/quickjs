@@ -359,6 +359,11 @@ struct JSRuntime {
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
+    /* T58 r7：跨线程的中断请求快路径标志。宿主（任意线程）置位后，
+       js_poll_interrupts 在每次检查时就能看到，不再等 interrupt_counter
+       走完 10000 次轮询；清理由中断回调在执行线程上完成。
+       用普通 int + 原子内建函数访问，避免给 JSRuntime 引入 C11 原子类型。 */
+    int interrupt_requested;
 
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
@@ -2237,6 +2242,19 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
 {
     rt->interrupt_handler = cb;
     rt->interrupt_opaque = opaque;
+}
+
+/* T58 r7：中断请求快路径标志，供 NAPI 桥在请求/清除中断时调用。
+   可从其他线程置位；js_poll_interrupts 用 relaxed 读判断，置位时立即进入
+   中断回调。回调（执行线程）负责在消费请求后调用 JS_ClearInterruptFlag。 */
+void JS_RequestInterruptFlag(JSRuntime *rt)
+{
+    __atomic_store_n(&rt->interrupt_requested, 1, __ATOMIC_RELEASE);
+}
+
+void JS_ClearInterruptFlag(JSRuntime *rt)
+{
+    __atomic_store_n(&rt->interrupt_requested, 0, __ATOMIC_RELEASE);
 }
 
 void JS_SetCanBlock(JSRuntime *rt, BOOL can_block)
@@ -7876,6 +7894,14 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 
 static inline __exception int js_poll_interrupts(JSContext *ctx)
 {
+    JSRuntime *rt = ctx->rt;
+    /* T58 r7：中断请求标志置位时立即检查，跳过 interrupt_counter 的
+       10000 次轮询间隔。有的脚本每轮只有少量检查点、轮内又长时间停在
+       原生内建（例如对大数组 fill，内部没有检查点），靠计数要几千轮才
+       轮得到一次回调。这里是一次 relaxed 原子读，未置位时接近普通内存读。 */
+    if (unlikely(__atomic_load_n(&rt->interrupt_requested, __ATOMIC_RELAXED) != 0)) {
+        return __js_poll_interrupts(ctx);
+    }
     if (unlikely(--ctx->interrupt_counter <= 0)) {
         return __js_poll_interrupts(ctx);
     } else {
