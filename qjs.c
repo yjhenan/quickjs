@@ -104,6 +104,9 @@ static int eval_file(JSContext *ctx, const char *filename, int module, int stric
     if (getenv("QJS_JSX"))
         eval_flags |= JS_EVAL_FLAG_JSX;
 #endif
+    /* E10：QJS_REJECT_TLA=1 时按宿主语义拒绝模块顶层 await（实验用）。 */
+    if (getenv("QJS_REJECT_TLA"))
+        eval_flags |= JS_EVAL_FLAG_REJECT_TLA;
     ret = eval_buf(ctx, buf, buf_len, filename, eval_flags);
     js_free(ctx, buf);
     return ret;

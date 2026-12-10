@@ -345,6 +345,10 @@ static inline JSValue __JS_NewShortBigInt(JSContext *ctx, int64_t d)
 /* allow top-level await in normal script. JS_Eval() returns a
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
+/* E10：模块求值不等待 Promise（宿主只调用一次），顶层 await 会让后续
+   代码静默不执行。打开这个位时在解析阶段按模块顶层拒绝顶层 await，
+   错误带源码位置；不开时行为与上游一致。 */
+#define JS_EVAL_FLAG_REJECT_TLA (1 << 8)
 /* E10 实验：把 JSX 元素降成工厂调用（FrameOS/quickts，MIT）。
    只有 quickjs.c 用 -DCONFIG_QUICKJS_JSX 编译时才生效；不定义该宏时
    这个位没有代码读取，行为与上游一致。 */

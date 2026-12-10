@@ -725,6 +725,9 @@ JSModuleDef *js_module_loader(JSContext *ctx,
             if (getenv("QJS_JSX"))
                 eval_flags |= JS_EVAL_FLAG_JSX;
 #endif
+            /* E10：QJS_REJECT_TLA=1 时 imported 模块也拒绝顶层 await。 */
+            if (getenv("QJS_REJECT_TLA"))
+                eval_flags |= JS_EVAL_FLAG_REJECT_TLA;
             /* compile the module */
             func_val = JS_Eval(ctx, (char *)buf, buf_len, module_name,
                                eval_flags);

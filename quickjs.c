@@ -22055,6 +22055,7 @@ typedef struct JSParseState {
     BOOL is_module; /* parsing a module */
     BOOL allow_html_comments;
     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
+    BOOL reject_tla; /* E10：打开时在解析阶段拒绝模块顶层 await */
 #ifdef CONFIG_QUICKJS_JSX
     BOOL jsx; /* E10：把 JSX 元素降成工厂调用 */
 #endif
@@ -27606,6 +27607,10 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             return js_parse_error(s, "unexpected 'await' keyword");
         if (!s->cur_func->in_function_body)
             return js_parse_error(s, "await in default expression");
+        /* E10：宿主不等待模块求值 Promise，模块顶层的 await 在解析时拒绝。
+           嵌套函数有 parent，不受影响。位置是 'await' 本身。 */
+        if (s->reject_tla && !s->cur_func->parent)
+            return js_parse_error(s, "Top-level await is not supported");
         if (next_token(s))
             return -1;
         if (js_parse_unary(s, PF_POW_FORBIDDEN))
@@ -29053,6 +29058,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             BlockEnv break_entry;
             int tok, bits;
             BOOL is_async;
+            const uint8_t *for_ptr = s->token.ptr; /* E10：for await 的报错位置 */
 
             if (next_token(s))
                 goto fail;
@@ -29065,6 +29071,12 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             } else if (s->token.val == TOK_AWAIT) {
                 if (!(s->cur_func->func_kind & JS_FUNC_ASYNC)) {
                     js_parse_error(s, "for await is only valid in asynchronous functions");
+                    goto fail;
+                }
+                /* E10：模块顶层的 for await 同样拒绝；宿主 acorn 的报错
+                   位置是 'for'，这里也用 'for'。 */
+                if (s->reject_tla && !s->cur_func->parent) {
+                    js_parse_error_pos(s, for_ptr, "Top-level await is not supported");
                     goto fail;
                 }
                 is_async = TRUE;
@@ -37127,6 +37139,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSModuleDef *m;
 
     js_parse_init(ctx, s, input, input_len, filename);
+    s->reject_tla = (flags & JS_EVAL_FLAG_REJECT_TLA) != 0;
 #ifdef CONFIG_QUICKJS_JSX
     s->jsx = (flags & JS_EVAL_FLAG_JSX) != 0;
 #endif
