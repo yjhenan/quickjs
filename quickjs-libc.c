@@ -718,9 +718,16 @@ JSModuleDef *js_module_loader(JSContext *ctx,
                 return NULL;
         } else {
             JSValue func_val;
+            int eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY;
+#ifdef CONFIG_QUICKJS_JSX
+            /* E10：import 进来的 .jsx 用 JSX；QJS_JSX=1 时对 .js 也打开。 */
+            eval_flags |= quickjs_jsx_eval_flags(module_name);
+            if (getenv("QJS_JSX"))
+                eval_flags |= JS_EVAL_FLAG_JSX;
+#endif
             /* compile the module */
             func_val = JS_Eval(ctx, (char *)buf, buf_len, module_name,
-                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+                               eval_flags);
             js_free(ctx, buf);
             if (JS_IsException(func_val))
                 return NULL;

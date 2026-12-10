@@ -352,6 +352,12 @@ static void compile_file(JSContext *ctx, FILE *fo,
         eval_flags |= JS_EVAL_TYPE_MODULE;
     else
         eval_flags |= JS_EVAL_TYPE_GLOBAL;
+#ifdef CONFIG_QUICKJS_JSX
+    /* E10：.jsx 按扩展名打开；QJSC_JSX=1 时对 .js 也打开。 */
+    eval_flags |= quickjs_jsx_eval_flags(filename);
+    if (getenv("QJSC_JSX"))
+        eval_flags |= JS_EVAL_FLAG_JSX;
+#endif
     obj = JS_Eval(ctx, (const char *)buf, buf_len, filename, eval_flags);
     if (JS_IsException(obj)) {
         js_std_dump_error(ctx);

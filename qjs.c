@@ -98,6 +98,12 @@ static int eval_file(JSContext *ctx, const char *filename, int module, int stric
         if (strict)
             eval_flags |= JS_EVAL_FLAG_STRICT;
     }
+#ifdef CONFIG_QUICKJS_JSX
+    /* E10：.jsx 按扩展名打开；QJS_JSX=1 时对 .js 也打开，方便对照宿主源码。 */
+    eval_flags |= quickjs_jsx_eval_flags(filename);
+    if (getenv("QJS_JSX"))
+        eval_flags |= JS_EVAL_FLAG_JSX;
+#endif
     ret = eval_buf(ctx, buf, buf_len, filename, eval_flags);
     js_free(ctx, buf);
     return ret;

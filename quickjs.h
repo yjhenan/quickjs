@@ -345,6 +345,21 @@ static inline JSValue __JS_NewShortBigInt(JSContext *ctx, int64_t d)
 /* allow top-level await in normal script. JS_Eval() returns a
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
+/* E10 实验：把 JSX 元素降成工厂调用（FrameOS/quickts，MIT）。
+   只有 quickjs.c 用 -DCONFIG_QUICKJS_JSX 编译时才生效；不定义该宏时
+   这个位没有代码读取，行为与上游一致。 */
+#define JS_EVAL_FLAG_JSX (1 << 9)
+#ifdef CONFIG_QUICKJS_JSX
+/* E10：按扩展名推断 JSX。宿主用 .js，运行时由 CLI/模块加载器另开
+   QJS_JSX=1 强制打开；.tsx 需要 TS，本次不启用。 */
+static inline int quickjs_jsx_eval_flags(const char *filename)
+{
+    size_t n = filename ? strlen(filename) : 0;
+    if (n >= 4 && !memcmp(filename + n - 4, ".jsx", 4))
+        return JS_EVAL_FLAG_JSX;
+    return 0;
+}
+#endif
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);

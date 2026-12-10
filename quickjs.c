@@ -22055,6 +22055,9 @@ typedef struct JSParseState {
     BOOL is_module; /* parsing a module */
     BOOL allow_html_comments;
     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
+#ifdef CONFIG_QUICKJS_JSX
+    BOOL jsx; /* E10：把 JSX 元素降成工厂调用 */
+#endif
     GetLineColCache get_line_col_cache;
 } JSParseState;
 
@@ -24665,6 +24668,11 @@ static __exception int js_parse_seek_token(JSParseState *s, const JSParsePos *sp
     return next_token(s);
 }
 
+#ifdef CONFIG_QUICKJS_JSX
+/* E10：JSX 解析。头文件依赖上面的 tokenizer 与 emit_* 函数，所以放在这里。 */
+#include "quickts_jsx.h"
+#endif
+
 /* return TRUE if a regexp literal is allowed after this token */
 static BOOL is_regexp_allowed(int tok)
 {
@@ -27001,7 +27009,18 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             emit_op(s, OP_import);
         }
         break;
+#ifdef CONFIG_QUICKJS_JSX
+    case '<':
+        if (!s->jsx)
+            goto unexpected_token;
+        if (ts_parse_jsx(s))
+            return -1;
+        break;
     default:
+    unexpected_token:
+#else
+    default:
+#endif
         return js_parse_error(s, "unexpected token in expression: '%.*s'",
                               (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
     }
@@ -37108,6 +37127,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSModuleDef *m;
 
     js_parse_init(ctx, s, input, input_len, filename);
+#ifdef CONFIG_QUICKJS_JSX
+    s->jsx = (flags & JS_EVAL_FLAG_JSX) != 0;
+#endif
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
