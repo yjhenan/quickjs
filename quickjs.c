@@ -24697,6 +24697,257 @@ static BOOL is_regexp_allowed(int tok)
     }
 }
 
+#ifdef CONFIG_QUICKJS_JSX
+/* E10：js_parse_skip_parens_token() 在判断箭头函数/解构前会先按 token
+   预扫一段源码。它不认识 JSX，扫到 `</Text>` 时会沿用“'>' 之后 '/' 可能
+   是正则”的启发式，调用 js_parse_regexp() 失败并留下一个 pending
+   SyntaxError；预扫也提前终止，导致参数默认值里带 JSX 的箭头函数识别
+   失败。下面两个函数只按 JSX 结构跳过源码，不生成字节码、不创建原子，
+   供预扫使用。
+
+   *pp 指向 '<'，成功时移到元素之后；失败返回 -1（异常可能已置位，由
+   调用方清理，真正的解析器会重新解析并给出正式错误）。 */
+
+static int ts_jsx_skip_embedded_expr(JSParseState *s, const uint8_t **pp);
+static int ts_jsx_skip_element(JSParseState *s, const uint8_t **pp, int depth);
+
+/* 跳过一个 `{...}` 表达式：从 '{' 之后开始，用 tokenizer 按括号层级
+   找到匹配的 '}'。last_tok 只用来区分正则字面量与除法、以及表达式
+   位置上的 '<' 是不是嵌套 JSX，规则与 js_parse_skip_parens_token() 一致。 */
+static int ts_jsx_skip_embedded_expr(JSParseState *s, const uint8_t **pp)
+{
+    char state[256];
+    size_t level = 1;
+    int last_tok = 0, c, tok_len;
+
+    /* 外层 '{' 由 JSX 扫描已经确认，作为栈底。 */
+    state[0] = '{';
+    s->buf_ptr = *pp + 1;
+    s->got_lf = FALSE;
+    if (next_token(s))
+        return -1;
+    for (;;) {
+        /* 表达式位置上的 '<' 可能是 JSX；标识符/数字/右括号之后的 '<'
+           是关系运算，按普通 token 继续。 */
+        if (s->jsx && s->token.val == '<' &&
+            (last_tok == 0 || is_regexp_allowed(last_tok))) {
+            const uint8_t *jsx_end = s->token.ptr;
+            if (ts_jsx_skip_element(s, &jsx_end, 0))
+                return -1;
+            s->buf_ptr = jsx_end;
+            last_tok = ')';
+            if (next_token(s))
+                return -1;
+        } else {
+            switch (s->token.val) {
+            case '(':
+            case '[':
+            case '{':
+                if (level >= sizeof(state))
+                    return -1;
+                state[level++] = s->token.val;
+                break;
+            case ')':
+                if (level == 0 || state[--level] != '(')
+                    return -1;
+                break;
+            case ']':
+                if (level == 0 || state[--level] != '[')
+                    return -1;
+                break;
+            case '}':
+                if (level == 0)
+                    return -1;
+                c = state[--level];
+                if (c == '`') {
+                    /* 模板字符串里的 '}'：继续解析模板 */
+                    free_token(s, &s->token);
+                    s->got_lf = FALSE;
+                    if (js_parse_template_part(s, s->buf_ptr))
+                        return -1;
+                    goto handle_template;
+                }
+                if (c != '{')
+                    return -1;
+                if (level == 0) {
+                    /* 找到了与外层 '{' 配对的 '}'。 */
+                    *pp = s->buf_ptr;
+                    return 0;
+                }
+                break;
+            case TOK_TEMPLATE:
+            handle_template:
+                if (s->token.u.str.sep != '`') {
+                    /* '${'：下一层 '}' 结束的是模板替换而不是普通块。 */
+                    if (level >= sizeof(state))
+                        return -1;
+                    state[level++] = '`';
+                }
+                break;
+            case TOK_EOF:
+                return -1;
+            case TOK_DIV_ASSIGN:
+                tok_len = 2;
+                goto parse_regexp;
+            case '/':
+                tok_len = 1;
+            parse_regexp:
+                if (is_regexp_allowed(last_tok)) {
+                    s->buf_ptr -= tok_len;
+                    if (js_parse_regexp(s)) {
+                        /* 预扫失败：清掉异常，交给正式解析器报错。 */
+                        JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+                        return -1;
+                    }
+                }
+                break;
+            }
+            if (s->token.val == TOK_IDENT &&
+                (token_is_pseudo_keyword(s, JS_ATOM_of) ||
+                 token_is_pseudo_keyword(s, JS_ATOM_yield))) {
+                last_tok = TOK_OF;
+            } else {
+                last_tok = s->token.val;
+            }
+            if (next_token(s))
+                return -1;
+        }
+    }
+}
+
+/* 跳过一个 JSX 元素。语法与 ts_jsx_element() 对齐，但只扫结构：
+   标签、属性、引号字符串、{表达式}、子节点与闭合标签。 */
+static int ts_jsx_skip_element(JSParseState *s, const uint8_t **pp, int depth)
+{
+    const uint8_t *p = *pp;
+    const uint8_t *end = s->buf_end;
+    const uint8_t *nstart;
+    size_t name_len;
+
+    if (depth > TS_JSX_MAX_DEPTH)
+        return -1;
+    if (p >= end || *p != '<')
+        return -1;
+    p = ts_jsx_skip_space(p + 1, end);
+
+    if (p < end && *p == '>') {
+        /* Fragment：<>...</> */
+        p++;
+        for (;;) {
+            if (p >= end)
+                return -1;
+            if (*p == '<') {
+                const uint8_t *r = ts_jsx_skip_space(p + 1, end);
+                if (r < end && *r == '/') {
+                    r = ts_jsx_skip_space(r + 1, end);
+                    if (r >= end || *r != '>')
+                        return -1;
+                    *pp = r + 1;
+                    return 0;
+                }
+                if (ts_jsx_skip_element(s, &p, depth + 1))
+                    return -1;
+            } else if (*p == '{') {
+                if (ts_jsx_skip_embedded_expr(s, &p))
+                    return -1;
+            } else {
+                while (p < end && *p != '<' && *p != '{')
+                    p++;
+            }
+        }
+    }
+
+    nstart = p;
+    while (p < end && ts_jsx_name_char(*p))
+        p++;
+    name_len = (size_t)(p - nstart);
+    if (name_len == 0)
+        return -1;
+
+    /* 属性，直到 '>' 或 '/>'。 */
+    for (;;) {
+        p = ts_jsx_skip_space(p, end);
+        if (p >= end)
+            return -1;
+        if (*p == '>') {
+            p++;
+            break;
+        }
+        if (p + 1 < end && p[0] == '/' && p[1] == '>') {
+            *pp = p + 2;
+            return 0;
+        }
+        if (*p == '{') {
+            if (ts_jsx_skip_embedded_expr(s, &p))
+                return -1;
+            continue;
+        }
+        {
+            const uint8_t *astart = p;
+            while (p < end && ts_jsx_name_char(*p))
+                p++;
+            if (p == astart)
+                return -1;
+        }
+        p = ts_jsx_skip_space(p, end);
+        if (p < end && *p == '=') {
+            p++;
+            p = ts_jsx_skip_space(p, end);
+            if (p >= end)
+                return -1;
+            if (*p == '"' || *p == '\'') {
+                int quote = *p++;
+                while (p < end && *p != quote)
+                    p++;
+                if (p >= end)
+                    return -1;
+                p++;
+            } else if (*p == '{') {
+                if (ts_jsx_skip_embedded_expr(s, &p))
+                    return -1;
+            } else if (*p == '<') {
+                if (ts_jsx_skip_element(s, &p, depth + 1))
+                    return -1;
+            } else {
+                return -1;
+            }
+        }
+    }
+
+    /* 子节点，直到匹配的闭合标签。 */
+    for (;;) {
+        if (p >= end)
+            return -1;
+        if (*p == '<') {
+            const uint8_t *r = ts_jsx_skip_space(p + 1, end);
+            if (r < end && *r == '/') {
+                const uint8_t *cstart;
+                r = ts_jsx_skip_space(r + 1, end);
+                cstart = r;
+                while (r < end && ts_jsx_name_char(*r))
+                    r++;
+                if (name_len != (size_t)(r - cstart) ||
+                    (name_len && memcmp(cstart, nstart, name_len) != 0))
+                    return -1;
+                r = ts_jsx_skip_space(r, end);
+                if (r >= end || *r != '>')
+                    return -1;
+                *pp = r + 1;
+                return 0;
+            }
+            if (ts_jsx_skip_element(s, &p, depth + 1))
+                return -1;
+        } else if (*p == '{') {
+            if (ts_jsx_skip_embedded_expr(s, &p))
+                return -1;
+        } else {
+            while (p < end && *p != '<' && *p != '{')
+                p++;
+        }
+    }
+}
+#endif /* CONFIG_QUICKJS_JSX */
+
 #define SKIP_HAS_SEMI       (1 << 0)
 #define SKIP_HAS_ELLIPSIS   (1 << 1)
 #define SKIP_HAS_ASSIGNMENT (1 << 2)
@@ -24730,6 +24981,36 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, BOOL no_line_
     js_parse_get_pos(s, &pos);
     last_tok = 0;
     for (;;) {
+#ifdef CONFIG_QUICKJS_JSX
+        /* E10：JSX 元素整体跳过。否则预扫会把 `</Name>` 中的 '/' 当成
+           正则开头（'>' 之后允许正则），js_parse_regexp() 失败并留下
+           pending SyntaxError，带 JSX 默认值的箭头函数也会识别失败。 */
+        if (s->jsx && s->token.val == '<' &&
+            (last_tok == 0 || is_regexp_allowed(last_tok))) {
+            const uint8_t *jsx_end = s->token.ptr;
+            if (ts_jsx_skip_element(s, &jsx_end, 0)) {
+                /* 预扫失败：清掉可能留下的异常；正式解析器会重新解析。 */
+                JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+                goto done;
+            }
+            s->buf_ptr = jsx_end;
+            last_tok = ')';
+            last_token_ptr = jsx_end;
+            if (next_token(s)) {
+                JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+                goto done;
+            }
+            if (level <= 1) {
+                tok = s->token.val;
+                if (token_is_pseudo_keyword(s, JS_ATOM_of))
+                    tok = TOK_OF;
+                if (no_line_terminator && has_lf_in_range(last_token_ptr, s->token.ptr))
+                    tok = '\n';
+                break;
+            }
+            continue;
+        }
+#endif
         switch(s->token.val) {
         case '(':
         case '[':
@@ -24796,7 +25077,8 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, BOOL no_line_
             if (is_regexp_allowed(last_tok)) {
                 s->buf_ptr -= tok_len;
                 if (js_parse_regexp(s)) {
-                    /* XXX: should clear the exception */
+                    /* 预扫不是正式解析：清掉异常，让正式解析器报错。 */
+                    JS_FreeValue(s->ctx, JS_GetException(s->ctx));
                     goto done;
                 }
             }
@@ -24812,7 +25094,8 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, BOOL no_line_
         }
         last_token_ptr = s->token.ptr;
         if (next_token(s)) {
-            /* XXX: should clear the exception generated by next_token() */
+            /* 预扫不是正式解析：清掉异常，让正式解析器报错。 */
+            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
             break;
         }
         if (level <= 1) {
@@ -28526,7 +28809,13 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 if (js_parse_destructuring_element(s, tok, 0, TRUE, skip_bits & SKIP_HAS_ELLIPSIS, TRUE, export_flag) < 0)
                     return -1;
             } else {
+#ifdef CONFIG_QUICKJS_JSX
+                /* E10：打开 JSX 时与宿主 acorn 的文案一致；未打开时保持
+                   上游 QuickJS 原文（QuickJS 自带测试不设 JSX flag）。 */
+                return js_parse_error(s, s->jsx ? "Unexpected token" : "variable name expected");
+#else
                 return js_parse_error(s, "variable name expected");
+#endif
             }
         }
         if (s->token.val != ',')
@@ -28652,7 +28941,13 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                     return -1;
                 has_destructuring = TRUE;
             } else {
+#ifdef CONFIG_QUICKJS_JSX
+                /* E10：打开 JSX 时与宿主 acorn 的文案一致；未打开时保持
+                   上游 QuickJS 原文（QuickJS 自带测试不设 JSX flag）。 */
+                return js_parse_error(s, s->jsx ? "Unexpected token" : "variable name expected");
+#else
                 return js_parse_error(s, "variable name expected");
+#endif
             }
             var_name = JS_ATOM_NULL;
         } else {

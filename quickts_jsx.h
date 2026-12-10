@@ -442,6 +442,10 @@ static __exception int ts_jsx_embedded_expr(JSParseState *s, const uint8_t **pp,
     if (allow_spread && s->token.val == TOK_ELLIPSIS) {
         if (next_token(s))
             return -1;
+        if (s->token.val == '}') {
+            /* acorn 对 `{...}` 空 spread 报 Unexpected token，位置指向 '}'。 */
+            return js_parse_error_pos(s, s->token.ptr, "Unexpected token");
+        }
     }
     if (js_parse_assign_expr(s))
         return -1;
@@ -575,7 +579,60 @@ static __exception int ts_jsx_props(JSParseState *s, const uint8_t **pp, int dep
                 }
                 if (has_colon)
                     return ts_jsx_error(s, nstart, "JSX namespaced attributes are not supported");
-                if (has_dot || !ts_jsx_attr_name_ok((const char *)nstart, nlen))
+                /* 点号属性：acorn 读完标识符后在 '.' 处报 Unexpected token。 */
+                if (has_dot) {
+                    for (i = 0; i < nlen; i++)
+                        if (nstart[i] == '.')
+                            return js_parse_error_pos(s, nstart + i, "Unexpected token");
+                }
+                /* 数字开头：acorn 先按数字字面量读，数字后紧跟标识符字符时
+                   在该字符处报 Identifier directly after number；其余情况
+                   数字本身不是属性名，报 Unexpected token。 */
+                if (nstart[0] >= '0' && nstart[0] <= '9') {
+                    size_t k = 0;
+                    if (nlen >= 2 && nstart[0] == '0' &&
+                        (nstart[1] == 'x' || nstart[1] == 'X')) {
+                        k = 2;
+                        while (k < nlen &&
+                               ((nstart[k] >= '0' && nstart[k] <= '9') ||
+                                (nstart[k] >= 'a' && nstart[k] <= 'f') ||
+                                (nstart[k] >= 'A' && nstart[k] <= 'F')))
+                            k++;
+                    } else if (nlen >= 2 && nstart[0] == '0' &&
+                               (nstart[1] == 'o' || nstart[1] == 'O')) {
+                        k = 2;
+                        while (k < nlen && nstart[k] >= '0' && nstart[k] <= '7')
+                            k++;
+                    } else if (nlen >= 2 && nstart[0] == '0' &&
+                               (nstart[1] == 'b' || nstart[1] == 'B')) {
+                        k = 2;
+                        while (k < nlen && (nstart[k] == '0' || nstart[k] == '1'))
+                            k++;
+                    } else {
+                        while (k < nlen && nstart[k] >= '0' && nstart[k] <= '9')
+                            k++;
+                        if (k < nlen && nstart[k] == '.') {
+                            k++;
+                            while (k < nlen && nstart[k] >= '0' && nstart[k] <= '9')
+                                k++;
+                        }
+                        if (k < nlen && (nstart[k] == 'e' || nstart[k] == 'E')) {
+                            k++;
+                            if (k < nlen && (nstart[k] == '+' || nstart[k] == '-'))
+                                k++;
+                            while (k < nlen && nstart[k] >= '0' && nstart[k] <= '9')
+                                k++;
+                        }
+                    }
+                    if (k < nlen &&
+                        ((nstart[k] >= 'a' && nstart[k] <= 'z') ||
+                         (nstart[k] >= 'A' && nstart[k] <= 'Z') ||
+                         nstart[k] == '_' || nstart[k] == '$'))
+                        return js_parse_error_pos(s, nstart + k,
+                                                  "Identifier directly after number");
+                    return js_parse_error_pos(s, nstart, "Unexpected token");
+                }
+                if (!ts_jsx_attr_name_ok((const char *)nstart, nlen))
                     return ts_jsx_error(s, nstart, "invalid JSX attribute name");
             }
             name = JS_NewAtomLen(s->ctx, (const char *)nstart, p - nstart);
