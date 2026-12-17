@@ -1014,7 +1014,10 @@ struct JSObject {
     /* count the number of weak references to this object. The object
        structure is freed only if header.ref_count = 0 and
        weakref_count = 0 */
-    uint32_t weakref_count; 
+    uint32_t weakref_count;
+    /* 本对象作为 WeakMap/WeakSet 键时，挂在它上面的弱映射记录单链表。
+       供 GC 按键做 ephemeron 标记：键可达时才标记对应的 value。 */
+    struct JSMapRecord *weak_map_list;
     JSShape *shape; /* prototype and property names + flag */
     JSProperty *prop; /* array of properties */
     union {
@@ -1086,6 +1089,9 @@ typedef struct JSMapRecord {
     BOOL empty : 8; /* TRUE if the record is deleted */
     struct list_head link;
     struct JSMapRecord *hash_next;
+    /* 键对象上的弱映射记录单链表（仅对象键使用） */
+    struct JSMapRecord *weak_map_next;
+    struct JSMapState *map; /* 所属的 Map 状态（弱键释放时回查） */
     JSValue key;
     JSValue value;
 } JSMapRecord;
@@ -1393,6 +1399,7 @@ static JSValue JS_InstantiateFunctionListItem2(JSContext *ctx, JSObject *p,
 static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv, int is_map);
 static void map_delete_weakrefs(JSRuntime *rt, JSWeakRefHeader *wh);
+static void weak_map_remove_records_for_key(JSRuntime *rt, JSObject *p);
 static void weakref_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh);
 static void finrec_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh);
 static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects);
@@ -5649,6 +5656,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->weakref_count = 0;
+    p->weak_map_list = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
     p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
@@ -6380,6 +6388,12 @@ static void free_object(JSRuntime *rt, JSObject *p)
     p->shape = NULL;
     p->prop = NULL;
 
+    /* 键对象被释放（或降级为 detached zombie）时删除它的弱映射记录。
+       否则记录会指向已不可达的键，value 的引用计数也无法归零。 */
+    if (unlikely(p->weak_map_list)) {
+        weak_map_remove_records_for_key(rt, p);
+    }
+
     finalizer = rt->class_array[p->class_id].finalizer;
     if (finalizer)
         (*finalizer)(rt, JS_MKPTR(JS_TAG_OBJECT, p));
@@ -6618,6 +6632,17 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                     }
                 }
                 prs++;
+            }
+
+            /* 若本对象是 WeakMap/WeakSet 的键，键可达时才标记对应 value。
+               gc_decref 访问所有对象、gc_scan 只访问存活对象，因此这里
+               自然实现 ephemeron 语义（value 指回 key 也能收回）。 */
+            if (unlikely(p->weak_map_list)) {
+                JSMapRecord *mr;
+                for (mr = p->weak_map_list; mr != NULL; mr = mr->weak_map_next) {
+                    if (!mr->empty)
+                        JS_MarkValue(rt, mr->value, mark_func);
+                }
             }
 
             if (p->class_id != JS_CLASS_OBJECT) {
@@ -52153,6 +52178,74 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
     s->record_count_threshold = new_hash_size * 2;
 }
 
+/* 把弱映射记录挂到键对象的 weak_map_list 上（仅对象键） */
+static void weak_map_record_link(JSMapRecord *mr)
+{
+    if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(mr->key);
+        mr->weak_map_next = p->weak_map_list;
+        p->weak_map_list = mr;
+    } else {
+        mr->weak_map_next = NULL;
+    }
+}
+
+/* 从键对象的 weak_map_list 摘除弱映射记录 */
+static void weak_map_record_unlink(JSMapRecord *mr)
+{
+    if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(mr->key);
+        JSMapRecord **pmr = &p->weak_map_list;
+        while (*pmr != NULL) {
+            if (*pmr == mr) {
+                *pmr = mr->weak_map_next;
+                break;
+            }
+            pmr = &(*pmr)->weak_map_next;
+        }
+    }
+    mr->weak_map_next = NULL;
+}
+
+/* 键对象 p 即将被释放时，删除它链表上的所有弱映射记录。
+   p 就是这些记录的键，因此直接减 weakref_count，不调用
+   js_weakref_free()（否则可能在释放 p 的过程中再次释放 p）。 */
+static void weak_map_remove_records_for_key(JSRuntime *rt, JSObject *p)
+{
+    JSMapRecord *mr = p->weak_map_list;
+
+    while (mr != NULL) {
+        JSMapRecord *next = mr->weak_map_next;
+        p->weak_map_list = next;
+        mr->weak_map_next = NULL;
+        if (!mr->empty) {
+            JSMapState *s = mr->map;
+            uint32_t h = map_hash_key(mr->key, s->hash_bits);
+            JSMapRecord **pmr = &s->hash_table[h];
+            for (;;) {
+                JSMapRecord *mr1 = *pmr;
+                if (mr1 == NULL)
+                    break;
+                if (mr1 == mr) {
+                    *pmr = mr1->hash_next;
+                    break;
+                }
+                pmr = &mr1->hash_next;
+            }
+            list_del(&mr->link);
+            s->record_count--;
+            assert(p->weakref_count > 0);
+            p->weakref_count--;
+            JS_FreeValueRT(rt, mr->value);
+        } else {
+            /* zombie 记录（WeakMap/WeakSet 不应出现，稳妥处理） */
+            list_del(&mr->link);
+        }
+        js_free_rt(rt, mr);
+        mr = next;
+    }
+}
+
 static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
                                    JSValueConst key)
 {
@@ -52164,8 +52257,10 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
         return NULL;
     mr->ref_count = 1;
     mr->empty = FALSE;
+    mr->map = s;
     if (s->is_weak) {
         mr->key = js_weakref_new(ctx, key);
+        weak_map_record_link(mr);
     } else {
         mr->key = JS_DupValue(ctx, key);
     }
@@ -52196,8 +52291,10 @@ static void map_delete_record_internal(JSRuntime *rt, JSMapState *s, JSMapRecord
 {
     if (mr->empty)
         return;
-    
+
     if (s->is_weak) {
+        /* 先摘链再释放键（js_weakref_free 可能释放键对象结构） */
+        weak_map_record_unlink(mr);
         js_weakref_free(rt, mr->key);
     } else {
         JS_FreeValueRT(rt, mr->key);
@@ -52597,6 +52694,16 @@ static void js_map_finalizer(JSRuntime *rt, JSValue val)
     if (s) {
         /* if the object is deleted we are sure that no iterator is
            using it */
+        if (s->is_weak) {
+            /* 第一趟：先把所有记录从键对象链表摘下。这样第二趟释放
+               value 时（value 可能又是本 map 的键）不会再次改动
+               s->records，避免遍历时删到 el1。 */
+            list_for_each(el, &s->records) {
+                mr = list_entry(el, JSMapRecord, link);
+                if (!mr->empty)
+                    weak_map_record_unlink(mr);
+            }
+        }
         list_for_each_safe(el, el1, &s->records) {
             mr = list_entry(el, JSMapRecord, link);
             if (!mr->empty) {
@@ -52625,11 +52732,21 @@ static void js_map_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 
     s = p->u.map_state;
     if (s) {
-        list_for_each(el, &s->records) {
-            mr = list_entry(el, JSMapRecord, link);
-            if (!s->is_weak)
+        if (s->is_weak) {
+            /* WeakMap/WeakSet：对象键的 value 由键对象上的 weak_map_list
+               在 mark_children 里按 ephemeron 规则标记（键可达才标记值）。
+               符号键不是 GC 对象、没有键钩子，这里直接标记其 value。 */
+            list_for_each(el, &s->records) {
+                mr = list_entry(el, JSMapRecord, link);
+                if (!mr->empty && !JS_IsObject(mr->key))
+                    JS_MarkValue(rt, mr->value, mark_func);
+            }
+        } else {
+            list_for_each(el, &s->records) {
+                mr = list_entry(el, JSMapRecord, link);
                 JS_MarkValue(rt, mr->key, mark_func);
-            JS_MarkValue(rt, mr->value, mark_func);
+                JS_MarkValue(rt, mr->value, mark_func);
+            }
         }
     }
 }
